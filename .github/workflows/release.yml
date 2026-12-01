@@ -17,9 +17,10 @@ jobs:
   # Merging it runs the publish workflow.
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
-      pull-requests: write
+      id-token: write
     steps:
       - name: Check ref
         if: github.ref != 'refs/heads/main'
@@ -66,9 +67,20 @@ jobs:
           cargo update --workspace
           git cliff --tag "v$VERSION" --output CHANGELOG.md
           git diff --stat
+      # Actions may not create pull requests in this org, so the job gets a
+      # short-lived token from OSPO for `gh pr create` only. It can open pull
+      # requests and read contents in this repository; it cannot push. The
+      # `git push` below still uses the job token that checkout stored.
+      - name: Get the release-pr token
+        id: release_pr_token
+        timeout-minutes: 10
+        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.1.0
+        with:
+          role: release
+          github-token: release-pr
       - name: Open pull request
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.release_pr_token.outputs.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           branch="release/v$VERSION"
@@ -82,3 +94,14 @@ jobs:
           url=$(gh pr create --base main --head "$branch" \
             --title "chore(release): v$VERSION" --body-file notes.md)
           echo "::notice title=Pull request::$url"
+      # Right after the last step that uses the token. The action does not revoke it.
+      - name: Revoke the release-pr token
+        if: always() && steps.release_pr_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.release_pr_token.outputs.token }}
+        run: |
+          curl -fsS --max-time 30 -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/installation/token \
+            || echo "::warning::Token revoke failed; the token ends within 1 hour."
